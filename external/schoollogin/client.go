@@ -52,7 +52,8 @@ func checkPlatformResponse(resp *http.Response, body []byte) error {
 		return fmt.Errorf("微学工接口返回 HTTP %d", resp.StatusCode)
 	}
 	content := strings.ToLower(string(body))
-	if strings.Contains(content, "tysfrz-login") || (strings.Contains(content, "id=\"fm1\"") && strings.Contains(content, "execution")) {
+	if strings.Contains(content, "tysfrz-login") || (strings.Contains(content, "id=\"fm1\"") && strings.Contains(content, "execution")) ||
+		(strings.Contains(content, "/authentication/") && strings.Contains(content, "returnurl")) {
 		return ErrSessionExpired
 	}
 	return nil

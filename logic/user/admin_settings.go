@@ -21,38 +21,40 @@ type AdminSettingsSnapshot struct {
 }
 
 var settingKeys = map[string]bool{
-	"jwt_expiration_hours":           false,
-	"captcha_ai_base_url":            false,
-	"captcha_ai_model":               false,
-	"captcha_ai_timeout_seconds":     false,
-	"captcha_ai_attempts":            false,
-	"captcha_ai_system_prompt":       false,
-	"captcha_ai_user_prompt":         false,
-	"school_captcha_timeout_seconds": false,
-	"school_request_timeout_seconds": false,
-	"smtp_host":                      false,
-	"smtp_port":                      false,
-	"smtp_from_name":                 false,
-	"smtp_ssl":                       false,
-	"student_limit_user":             false,
-	"student_limit_sponsor":          false,
-	"student_limit_admin":            false,
-	"student_limit_super_admin":      false,
-	"username_min_length":            false,
-	"password_min_length":            false,
-	"email_code_ttl_minutes":         false,
-	"email_code_resend_seconds":      false,
-	"task_max_retries":               false,
-	"task_batch_size":                false,
-	"cookie_refresh_time":            false,
-	"cookie_refresh_concurrency":     false,
-	"activity_audit_time":            false,
-	"jwt_secret":                     true,
-	"captcha_ai_api_key":             true,
-	"amap_web_key":                   true,
-	"amap_security_js_code":          true,
-	"smtp_username":                  true,
-	"smtp_password":                  true,
+	"jwt_expiration_hours":                false,
+	"captcha_ai_base_url":                 false,
+	"captcha_ai_model":                    false,
+	"captcha_ai_timeout_seconds":          false,
+	"captcha_ai_attempts":                 false,
+	"captcha_ai_system_prompt":            false,
+	"captcha_ai_user_prompt":              false,
+	"school_captcha_timeout_seconds":      false,
+	"school_request_timeout_seconds":      false,
+	"smtp_host":                           false,
+	"smtp_port":                           false,
+	"smtp_from_name":                      false,
+	"smtp_ssl":                            false,
+	"student_limit_user":                  false,
+	"student_limit_sponsor":               false,
+	"student_limit_admin":                 false,
+	"student_limit_super_admin":           false,
+	"username_min_length":                 false,
+	"password_min_length":                 false,
+	"email_code_ttl_minutes":              false,
+	"email_code_resend_seconds":           false,
+	"task_max_retries":                    false,
+	"task_batch_size":                     false,
+	"session_refresh_attempts":            false,
+	"session_refresh_before_sign_minutes": false,
+	"cookie_refresh_time":                 false,
+	"cookie_refresh_concurrency":          false,
+	"activity_audit_time":                 false,
+	"jwt_secret":                          true,
+	"captcha_ai_api_key":                  true,
+	"amap_web_key":                        true,
+	"amap_security_js_code":               true,
+	"smtp_username":                       true,
+	"smtp_password":                       true,
 }
 
 func GetAdminSettings(actorID int) (*AdminSettingsSnapshot, error) {
@@ -220,6 +222,10 @@ func validateSetting(key, value string) error {
 			max = 20
 		case "task_batch_size":
 			min, max = 1, 100
+		case "session_refresh_attempts":
+			max = 5
+		case "session_refresh_before_sign_minutes":
+			max = 1440
 		case "cookie_refresh_concurrency":
 			min, max = 1, 20
 		default:

@@ -46,11 +46,11 @@ func GetActivityList(cookies []*http.Cookie) ([]Activity, error) {
 	client := newSchoolClient()
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求失败: %v", err)
+		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	body, err := readPlatformResponse(resp)
 	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %v", err)
+		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
 
 	// 假设响应是 JSON 格式，里面有 data 字段是活动列表

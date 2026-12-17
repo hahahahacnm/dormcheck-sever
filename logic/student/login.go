@@ -94,6 +94,10 @@ func VerifyAndSaveStudentCredentials(stuID, plainPassword string) (string, error
 	if strings.TrimSpace(stuID) == "" || plainPassword == "" {
 		return "", errors.New("学号和密码不能为空")
 	}
+	// Serialize manual credential updates with background session recovery so
+	// a stale login cannot overwrite freshly verified cookies.
+	unlock := lockStudentSession(stuID)
+	defer unlock()
 	var lastErr error
 	for i := 1; i <= config.GetInt("captcha_ai_attempts", 3); i++ {
 		log.Printf("🔁 正在进行第 %d 次登录尝试...\n", i)
@@ -228,14 +232,20 @@ func bindingLimit(role int) (int, string) {
 // LoginWithoutBind 仅用于登录获取 cookies，不进行绑定
 func LoginWithoutBind(stuID, plainPassword string) ([]*http.Cookie, error) {
 	var lastErr error
+	attempts := config.GetInt("captcha_ai_attempts", 3)
+	if attempts < 1 {
+		attempts = 1
+	}
 
-	for i := 1; i <= config.GetInt("captcha_ai_attempts", 3); i++ {
+	for i := 1; i <= attempts; i++ {
 		log.Printf("🔁 第 %d 次尝试登录学号 %s...\n", i, stuID)
 
 		// 每次重试都必须重新获取验证码和预登录 cookies
 		base64Img, preCookies, err := schoollogin.GetValidateCodeBase64()
 		if err != nil {
-			return nil, fmt.Errorf("获取验证码失败: %v", err)
+			lastErr = fmt.Errorf("获取验证码失败: %v", err)
+			log.Printf("⚠️ 第 %d 次获取验证码失败，准备重试: %v\n", i, err)
+			continue
 		}
 
 		valCode, err := utils.RecognizeCaptcha(base64Img)
@@ -246,13 +256,10 @@ func LoginWithoutBind(stuID, plainPassword string) ([]*http.Cookie, error) {
 
 		loginResult, err := schoollogin.Login(stuID, plainPassword, valCode, preCookies)
 		if err != nil {
-			// 如果平台提示验证码问题，则再试
-			if strings.Contains(err.Error(), "验证码") {
-				lastErr = err
-				log.Printf("⚠️ 第 %d 次登录验证码错误，重新识别中...\n", i)
-				continue
-			}
-			return nil, fmt.Errorf("登录失败: %v", err)
+			// 网络或平台临时故障时继续重试；平台返回的凭证错误在下面处理。
+			lastErr = fmt.Errorf("登录失败: %v", err)
+			log.Printf("⚠️ 第 %d 次登录请求失败，准备重试: %v\n", i, err)
+			continue
 		}
 
 		// 核心修复：检测平台提示信息是否为验证码错误
@@ -261,7 +268,7 @@ func LoginWithoutBind(stuID, plainPassword string) ([]*http.Cookie, error) {
 				lastErr = fmt.Errorf("微学工接口未返回登录结果")
 				continue
 			}
-			if strings.Contains(loginResult.Response.Message, "验证码") {
+			if strings.Contains(loginResult.Response.Message, "验证码") || strings.Contains(loginResult.Response.Message, "ValCode") {
 				lastErr = fmt.Errorf("登录失败: %s", loginResult.Response.Message)
 				log.Printf("⚠️ 第 %d 次登录验证码错误，重新识别中...\n", i)
 				continue
