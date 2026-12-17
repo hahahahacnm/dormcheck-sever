@@ -156,16 +156,67 @@ func executeSignTask(task *database.Task, manual bool) error {
 	if err := database.DB.First(&stu, "stu_id = ?", task.StuID).Error; err != nil {
 		return updateAndReturn("failed", fmt.Sprintf("找不到学号 %s 对应的学生信息", task.StuID))
 	}
-	if stu.Cookies == "" {
-		return updateAndReturn("failed", "用户未登录或 Cookie 缺失")
+
+	cookieStr := strings.TrimSpace(stu.Cookies)
+	var cookies []*http.Cookie
+	var cookieErr error
+	if cookieStr != "" {
+		cookies, cookieErr = utils.DeserializeCookies(cookieStr)
+		if cookieErr != nil {
+			return updateAndReturn("failed", fmt.Sprintf("cookie 解析失败: %v", cookieErr))
+		}
 	}
 
-	// 解析 cookie
-	cookies, err := utils.DeserializeCookies(stu.Cookies)
-	if err != nil {
-		return updateAndReturn("failed", fmt.Sprintf("cookie 解析失败: %v", err))
+	// Proactively refresh sessions older than the configured threshold so a
+	// shortened upstream session TTL does not fail the scheduled sign-in.
+	// A proactive refresh failure does not abort while an old cookie exists;
+	// the old cookie is tried and reactive recovery runs if the platform
+	// reports session expiry.
+	var proactiveRefreshErr error
+	if maxAgeMinutes := config.GetInt("session_refresh_before_sign_minutes", 30); maxAgeMinutes > 0 {
+		freshCookies, refreshed, refreshErr := EnsureStudentSessionFresh(stu.StuID, time.Duration(maxAgeMinutes)*time.Minute)
+		if refreshErr != nil {
+			proactiveRefreshErr = refreshErr
+			log.Printf("⚠️ 学号 %s 签到前刷新登录状态失败，将尝试使用现有 Cookie: %v", stu.StuID, refreshErr)
+		} else if len(freshCookies) > 0 {
+			cookies = freshCookies
+			cookieStr = utils.SerializeCookies(cookies)
+			if refreshed {
+				log.Printf("🔄 学号 %s 已在签到前刷新登录状态", stu.StuID)
+			}
+		}
 	}
 
+	if cookieStr == "" || len(cookies) == 0 {
+		if proactiveRefreshErr != nil {
+			return updateAndReturn("failed", fmt.Sprintf("用户未登录或 Cookie 缺失，自动重新登录失败: %v", proactiveRefreshErr))
+		}
+		refreshedCookies, _, refreshErr := RefreshStudentSession(stu.StuID, "")
+		if refreshErr != nil {
+			return updateAndReturn("failed", fmt.Sprintf("用户未登录或 Cookie 缺失，自动重新登录失败: %v", refreshErr))
+		}
+		cookies = refreshedCookies
+		cookieStr = utils.SerializeCookies(cookies)
+	}
+
+	submit := func(currentCookies []*http.Cookie) (bool, string, error) {
+		return submitSignRequest(task, currentCookies)
+	}
+	refresh := func(staleCookies string) ([]*http.Cookie, error) {
+		refreshedCookies, _, refreshErr := RefreshStudentSession(task.StuID, staleCookies)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		if len(refreshedCookies) == 0 {
+			return nil, errors.New("重新登录未返回有效 Cookie")
+		}
+		return refreshedCookies, nil
+	}
+	status, errMsg := runSignAttempts(task, cookies, cookieStr, sessionRefreshAttempts(), submit, refresh)
+	return updateAndReturn(status, errMsg)
+}
+
+func submitSignRequest(task *database.Task, cookies []*http.Cookie) (bool, string, error) {
 	// 构造请求
 	form := url.Values{
 		"ActivityId":     {task.ActivityID},
@@ -178,7 +229,7 @@ func executeSignTask(task *database.Task, manual bool) error {
 	}
 	req, err := http.NewRequest("POST", schoollogin.SubmitSigninURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return updateAndReturn("failed", fmt.Sprintf("请求构造失败: %v", err))
+		return false, "", fmt.Errorf("请求构造失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", "Mozilla/5.0")
@@ -194,30 +245,68 @@ func executeSignTask(task *database.Task, manual bool) error {
 	client := schoollogin.NewSchoolClient()
 	resp, err := client.Do(req)
 	if err != nil {
-		return updateAndReturn("failed", fmt.Sprintf("请求发送失败: %v", err))
+		return false, "", fmt.Errorf("请求发送失败: %w", err)
 	}
 	body, err := schoollogin.ReadPlatformResponse(resp)
 	if err != nil {
-		return updateAndReturn("failed", err.Error())
+		return false, "", err
 	}
 
 	// 解析响应
 	var result map[string]interface{}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return updateAndReturn("failed", fmt.Sprintf("响应解析失败: %v", err))
+		return false, "", fmt.Errorf("响应解析失败: %w", err)
 	}
 
 	// 提取结果
 	isOK, _ := result["isok"].(bool)
 	msg, _ := result["msg"].(string)
+	return isOK, msg, nil
+}
 
-	// 判断状态
-	if isOK || msg == "该活动已经签到成功" {
-		return updateAndReturn("success", "")
-	} else {
-		if strings.TrimSpace(msg) == "" {
-			msg = "第三方平台未返回失败原因"
-		}
-		return updateAndReturn("failed", msg)
+type signSubmitFunc func(cookies []*http.Cookie) (isOK bool, msg string, err error)
+type signRefreshFunc func(staleCookies string) ([]*http.Cookie, error)
+
+// runSignAttempts submits a sign-in request and, when the upstream platform
+// reports that the SSO session expired, refreshes the session and retries at
+// most maxRefresh times. Non-session errors and business rejections are not
+// retried with a new login.
+func runSignAttempts(task *database.Task, cookies []*http.Cookie, cookieStr string, maxRefresh int, submit signSubmitFunc, refresh signRefreshFunc) (string, string) {
+	if maxRefresh < 0 {
+		maxRefresh = 0
 	}
+	var lastErr error
+	for attempt := 0; attempt <= maxRefresh; attempt++ {
+		isOK, msg, err := submit(cookies)
+		if err == nil {
+			if isOK || msg == "该活动已经签到成功" {
+				return "success", ""
+			}
+			if strings.TrimSpace(msg) == "" {
+				msg = "第三方平台未返回失败原因"
+			}
+			return "failed", msg
+		}
+		lastErr = err
+		if !errors.Is(err, schoollogin.ErrSessionExpired) {
+			return "failed", err.Error()
+		}
+		if attempt >= maxRefresh {
+			break
+		}
+		log.Printf("🔄 任务 %d（学号 %s）登录状态已失效，正在自动重新登录并重试签到（第 %d 次）...", task.ID, task.StuID, attempt+1)
+		refreshed, refreshErr := refresh(cookieStr)
+		if refreshErr != nil {
+			return "failed", fmt.Sprintf("%s；自动重新登录失败: %v", err.Error(), refreshErr)
+		}
+		if len(refreshed) == 0 {
+			return "failed", fmt.Sprintf("%s；自动重新登录未返回有效 Cookie", err.Error())
+		}
+		cookies = refreshed
+		cookieStr = utils.SerializeCookies(cookies)
+	}
+	if lastErr != nil {
+		return "failed", fmt.Sprintf("%s；自动重新登录后仍无法恢复会话", lastErr.Error())
+	}
+	return "failed", "第三方平台未返回签到结果"
 }
